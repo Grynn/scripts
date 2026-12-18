@@ -1,0 +1,1068 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = []
+# ///
+"""otp: forward OTPs from SMS and email to WhatsApp for a while (30 minutes by default), then exit.
+
+A source is a kind of message to watch; a destination is a WhatsApp recipient. One run watches the
+sources picked at start and sends to destinations picked by hand, one or more, from one shared
+whitelist. There is no "everyone" option.
+
+Sources, government (picked by default; --source all means these four)
+  mca        every MCA message, OTPs and notices alike: SMS from GOVMCA-*, mail from mca.gov.in
+  gst        GSTN OTPs, plus confirmations of a filed return (ARN) and of a challan payment (CPIN),
+             succeeded or failed: SMS from GSTIND-*, mail from gst.gov.in. Filing reminders,
+             password changes and other notices are skipped, because GSTN sends several a day
+  incometax  e-Filing OTPs, plus confirmations of a paid challan and of an e-verified return:
+             SMS from ITDCPC-*/ITDEFL-*, mail from *.incometax.gov.in. Refund, processing and
+             due-date notices are skipped
+  aadhaar    UIDAI Aadhaar OTPs only: SMS from ADHAAR-*, mail from uidai.gov.in
+Sources, banks (OTPs only, never balance, debit, credit or other alerts; on only when named with
+--source or marked in a picker, never part of "all" or the default)
+  hdfc       HDFC Bank OTPs: SMS from HDFCBK-*, mail from hdfcbank.bank.in
+  icici      ICICI Bank OTPs: SMS from ICICI?-* (ICICIO-S); ICICI never mails a code, so no mail
+
+Usage
+  otp                                  pick sources, then destinations, in fzf (Tab marks several,
+                                       Enter accepts), then asks how many minutes to run (Enter = 30)
+  otp --to NAME [--to NAME]            send to these destinations; NAME is a whitelist name (any
+                                       unique part, case ignored), a phone number or a JID. zsh completes it
+  otp --minutes N                      run for N minutes instead of asking (default 30)
+  otp --source gst [--source hdfc]     watch only these sources: mca, gst, incometax, aadhaar, hdfc,
+                                       icici, or all (the four government ones); repeatable.
+                                       --kind is the same option under its old name
+  otp --to NAME --dry-run              same loop, sends nothing
+  otp --to NAME --dry-run --replay-minutes N   one pass over the last N minutes, sends nothing
+  Without a terminal (agents, scripts) you must pass --to; the sources are then --source or the
+  four government ones, and the run lasts --minutes or 30.
+
+While it runs in the foreground of a terminal
+  A status bar at the bottom shows destinations, sources, time left and messages sent; events print
+  above it as short lines (the log file still gets everything). Keys act at once:
+    s  sources (fzf, the active ones pre-marked)    d  destinations (fzf, current ones pre-marked)
+    t  time left                                    ?  a menu of the same three
+  Changes apply at once. Ctrl-C stops.
+  In the background (started with &, or after Ctrl-Z then bg) there is no status bar and keys are
+  not read; it comes back after fg. A source added mid-run only forwards messages that arrive after it.
+
+  Reading SMS needs Full Disk Access, which a launchd job does not have. Run it from a shell
+  that can already read ~/Library/Messages/chat.db.
+
+What destinations get
+  Government OTPs: "GST sms: <code>", "Aadhaar sms: <code>", "Income Tax email: <code>" ...
+                   (several codes from one poll share a line)
+  Bank OTPs:       "HDFC sms: <the sentence with the code, what it is for>", cut before the
+                   "never share" security text, at most 200 characters; one per line
+  Confirmations:   "GST sms: <text>", "Income Tax email: <subject>: <excerpt>" (gst, incometax).
+                   The SMS and the mail for one ARN, or for one CPIN and outcome, go out once
+  Anything else:   "MCA sms: <text>" or "MCA email: <text>", without the signature (mca only)
+
+Destinations: one whitelist shared by every source
+  $XDG_CONFIG_HOME/otp/recipients, else ~/.config/otp/recipients: one "Name=JID" per line,
+  # starts a comment. Nothing is ever sent to a JID that is not listed here.
+  Keep this file out of the repo, because it holds phone numbers.
+
+Files, in $XDG_LOG_HOME/otp, else $XDG_STATE_HOME/otp, else ~/.local/state/otp
+  otp.pid   pid of the running instance, removed on exit. Stop it with: kill "$(cat otp.pid)"
+  otp.log   append-only log, shared by all runs
+
+Log format
+  <ISO timestamp> level=INFO|WARN|ERROR event=<name> run=<run id> pid=<pid> key=value ...
+  Values containing spaces, quotes or = are JSON-quoted. Digits in message text are masked as #,
+  and so is every OTP the run has seen, letters included, so OTP values never reach the log.
+  Dry runs are marked by dry_run=true on run_start. In log fields a source is a "portal" and the
+  destinations are "recipients".
+
+Events
+  settings_changed    destinations, sources or deadline changed with s, d, t or the ? menu; gives the new values
+  run_start           process started; gives portals, deadline, recipients, log and pid paths, stop command
+  preflight           one check passed: sms_db, gmail or wacli
+  preflight_failed    a check failed, the run exits with code 3; see error and fix
+  armed               polling began; messages from before this point are never forwarded
+  heartbeat           every 60s: polls, remaining_s, delivered, send_failures, poll_errors
+  message_detected    new message to forward; portal (the source), source (sms|email), id, sender,
+                      received_at, lag_s, kind=otp|confirmation|notice
+  message_skipped     not forwarded; reason=stale|sender_not_allowed|dmarc_fail|unreadable_body|not_otp|duplicate
+                      (not_otp: a reminder, notice or bank alert; duplicate: a confirmation already sent this run)
+  send_ok             one recipient accepted; to, jid, attempt, elapsed_ms, text_masked
+  send_retry          one send attempt failed, will retry
+  send_failed         all attempts failed; THAT RECIPIENT DID NOT GET THE MESSAGE
+  forward_done        one forward finished; delivered=N recipients=M (N<M means a failure)
+  dry_run_would_send  dry run only; what would have gone out
+  poll_error          a source check failed; consecutive>=3 is logged as ERROR and means it is down
+  start_refused       another instance holds the pid file; this one exits with code 2
+  crashed             unexpected exception; see error
+  run_end             last line of a run; reason=deadline|signal:<NAME>|crash, totals, exit_code
+
+Monitoring
+  Follow one run with: grep 'run=<run id>' otp.log
+  Act on any level=WARN or level=ERROR line.
+  A delivered message reads: message_detected, then send_ok per recipient, then forward_done.
+  No heartbeat for 120s and no run_end means the process died or the Mac slept.
+
+Exit codes
+  0 finished or stopped by signal, 1 at least one send failed, 2 already running or bad arguments,
+  3 preflight failed, 4 crashed
+"""
+import argparse
+import fcntl
+import html
+import json
+import os
+import re
+import signal
+import sqlite3
+import subprocess
+import select
+import shutil
+import sys
+import termios
+import threading
+import time
+import traceback
+import tty
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+
+DEFAULT_MINUTES = 30
+MAX_MINUTES = 240
+POLL_SECONDS = 10
+HEARTBEAT_SECONDS = 60
+STALE_SECONDS = 300  # a message older than this at start is never forwarded
+SEND_ATTEMPTS = 3
+MAX_NOTICE = 600
+MAX_BANK_TEXT = 200  # a bank OTP goes out as the sentence carrying the code, at most this long
+EXCERPT = 300  # a confirmation mail goes out as "<subject>: <excerpt>" of about this many characters
+
+# Sources watched; --source narrows the run to some of them. "group" decides what --source all and
+# the pickers start with: government sources are on by default, bank sources only when named.
+# Keys: otp (the code is the first non-empty group), confirm (optional: filing or payment
+# confirmations, forwarded as text), notices (forward everything else as text), sentence (forward
+# the OTP as its sentence, not the bare code), email_domain (None: the source never mails).
+PROFILES = {
+    "mca": {
+        "label": "MCA",
+        "group": "government",
+        "description": "MCA portal OTPs and notices",
+        "sms_like": ["%GOVMCA%"],
+        "sms_sender": re.compile(r"^(?:[A-Z]{2}-)?GOVMCA-[A-Z]$"),
+        "email_domain": "mca.gov.in",
+        # Every MCA template reads "... OTP to <purpose> is 1234". Digits only, so the
+        # "OTP is valid for 30 minutes" sentence can never match.
+        "otp": re.compile(r"\bOTP\b[^.]{0,90}?\bis\s+(\d{4,8})\b"),
+        "notices": True,
+    },
+    "gst": {
+        "label": "GST",
+        "group": "government",
+        "description": "GSTN OTPs, filed-return (ARN) and challan (CPIN) confirmations",
+        "sms_like": ["%GSTIND%"],
+        "sms_sender": re.compile(r"^(?:[A-Z]{2}-)?GSTIND-[A-Z]$"),
+        "email_domain": "gst.gov.in",
+        # GSTN codes are six capitals and digits. SMS: "OTP for authentication using EVC is 4C1F9A."
+        # Mail: "Your One Time Password (OTP) for Electronic Verification of the Form is 4C1F9A."
+        # The password-change code ("One Time Password for change of your password ... is 123456.")
+        # has no "OTP" in it, so it never matches, and it is not a confirmation either.
+        "otp": re.compile(r"\bOTP\b[^.]{0,90}?\bis\s+([A-Z0-9]{6})\b"),
+        # SMS "Your GSTR1 for 112026 is filed successfully and acknowledged vide ARN is AA...J."
+        # Mail "Acknowledgement Reference Number(ARN) AA...X You have filed the Return/ Statement
+        # successfully ...". Payments, SMS "... against CPIN 26012345678901 is successful on ..."
+        # (or failed), mail "... against CPIN ... has been credited to your Electronic Cash
+        # Ledger." (or "is unsuccessful."). Each alternative starts at its sentence, so a mail
+        # excerpt that starts at the match keeps the ARN or the amount.
+        "confirm": re.compile(
+            r"\bYour\b.{0,80}?\bis filed successfully\b"
+            r"|\bAcknowledge?ment Reference Number ?\(ARN\) ?[A-Z]{2}\d{12}[A-Z]\b.{0,40}?\bYou have filed\b"
+            r"|\bYou have filed the [\w/ ]{0,30}?successfully\b"
+            r"|(?:\bTransaction\b.{0,120}?)?\bagainst CPIN \d{14}\b.{0,80}?"
+            r"\b(?:is successful|is unsuccessful|(?:is )?failed|has been credited)\b",
+            re.I),
+        "notices": False,  # GSTN sends filing reminders and other notices several times a day
+    },
+    "incometax": {
+        "label": "Income Tax",
+        "group": "government",
+        "description": "e-Filing OTPs, paid-challan and e-verification confirmations",
+        # ITDCPC-S is seen here (refund/ITR notices). ITDEFL is the e-filing OTP sender as
+        # commonly reported; not yet seen on this phone (checked 9 Dec 2026).
+        "sms_like": ["%ITDCPC%", "%ITDEFL%"],
+        "sms_sender": re.compile(r"^(?:[A-Z]{2}-)?(?:ITDCPC|ITDEFL)-[A-Z]$"),
+        # Mail: communication@cpc.incometax.gov.in, "Your OTP for Contact details verification is 123456."
+        "email_domain": "incometax.gov.in",
+        "otp": re.compile(r"\bOTP\b[^.]{0,90}?\bis\s+(\d{6})\b"),
+        # "Challan payment of Rs. ... has been successfully paid." and "ITR:1 of 2026 for ... has
+        # been successfully e-Verified." (mail: "The Income Tax Return: ITR1 of ..."). A refund
+        # "has been successfully credited", which is not a confirmation of anything filed or paid.
+        "confirm": re.compile(
+            r"\bChallan payment\b.{0,200}?\bhas been successfully paid\b"
+            r"|\b(?:The Income Tax Return|ITR)\b.{0,120}?\bhas been successfully e-?Verified\b",
+            re.I),
+        "notices": False,  # refund, processing and due-date notices are not forwarded
+    },
+    "aadhaar": {
+        "label": "Aadhaar",
+        "group": "government",
+        "description": "UIDAI Aadhaar OTPs",
+        # UIDAI SMS: "123456 is OTP for Aadhaar (XX1234) (valid for 10 mins) at Dir of Income Tax. ... -UIDAI"
+        "sms_like": ["%ADHAAR%"],
+        "sms_sender": re.compile(r"^(?:[A-Z]{2}-)?ADHAAR-[A-Z]$"),
+        "email_domain": "uidai.gov.in",
+        "otp": re.compile(r"\b(\d{6}) is (?:the )?OTP for Aadhaar\b|\bOTP\b[^.]{0,90}?\bis\s+(\d{6})\b"),
+        "notices": False,  # authentication-success mails and app promotions are not forwarded
+    },
+    "hdfc": {
+        "label": "HDFC",
+        "group": "bank",
+        "description": "HDFC Bank OTPs only, never alerts",
+        # HDFCBK-S / HDFCBK-T, sometimes with an operator prefix (AD-, JM-, VM-). Not HDFCSC
+        # (HDFC Securities) or HDFCBN. Alerts and OTPs share the sender, so the body decides.
+        "sms_like": ["%HDFCBK%"],
+        "sms_sender": re.compile(r"^(?:[A-Z]{2}-)?HDFCBK-[A-Z]$"),
+        "email_domain": "hdfcbank.bank.in",
+        # "123456 is your OTP for ...", "OTP is 123456 for txn of INR ...", "...identity.OTP to login
+        # is 123456." Mail puts a greeting first: "Greetings from HDFC Bank! 123456 is the OTP ...",
+        # "Dear SOMEONE, 123456 is your OTP ...", so the code may follow a sentence end or a comma.
+        # Alerts that merely mention OTP ("without OTP/PIN", "Incorrect OTP", "NEVER share OTP")
+        # have no code next to it.
+        "otp": re.compile(r"(?:^\s*|[.!?,]\s*)(\d{6}) is (?:your|the) (?:OTP|One Time Password)\b"
+                          r"|\bOTP (?:is|to login is) (\d{6})\b"),
+        "notices": False,
+        "sentence": True,
+    },
+    "icici": {
+        "label": "ICICI",
+        "group": "bank",
+        "description": "ICICI Bank OTPs only, never alerts (SMS only)",
+        # Every OTP seen came from ICICIO-S; other ICICI?-? senders carry alerts and end as not_otp.
+        "sms_like": ["%ICICI%"],
+        "sms_sender": re.compile(r"^(?:[A-Z]{2}-)?ICICI[A-Z]-[A-Z]$"),
+        "email_domain": None,  # ICICI never mails the code
+        # "123456 is the OTP for ...", "123456 is OTP for NEFT txn ...", "123456 is your OTP to ..."
+        "otp": re.compile(r"^\s*(\d{6}) is (?:the |your )?OTP\b"),
+        "notices": False,
+        "sentence": True,
+    },
+}
+GOVERNMENT = [p for p in PROFILES if PROFILES[p]["group"] == "government"]
+NAME = "otp"
+ACTIVE = list(GOVERNMENT)  # set from --source or the picker in main
+# A bank OTP's forwarded sentence ends before the first of these security warnings.
+BANK_CUT = re.compile(r"\b(?:please\s+)?(?:never share|do not share|do not disclose|otps are secret|not you"
+                      r"|valid for|valid till|bank never)", re.I)
+ARN_RE = re.compile(r"\b[A-Z]{2}\d{12}[A-Z]\b")
+CPIN_RE = re.compile(r"\bCPIN\b\W{0,3}(\d{14})\b")
+FZF = "/opt/homebrew/bin/fzf"
+
+CONFIG_PATH = os.path.join(
+    os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "otp", "recipients"
+)
+CHAT_DB = os.path.expanduser("~/Library/Messages/chat.db")
+GOG = "/opt/homebrew/bin/gog"
+WACLI = os.path.expanduser("~/.local/bin/wacli")
+LOG_DIR = os.path.join(
+    os.environ.get("XDG_LOG_HOME") or os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"),
+    "otp",
+)
+LOG_PATH = os.path.join(LOG_DIR, f"{NAME}.log")
+PID_PATH = os.path.join(LOG_DIR, f"{NAME}.pid")
+
+APPLE_EPOCH = 978307200
+JID_RE = re.compile(r"^\d{8,15}@s\.whatsapp\.net$")
+
+RUN_ID = f"{datetime.now():%Y%m%d-%H%M%S}"
+LOG = None
+LOG_LOCK = threading.Lock()
+CODES = set()  # every OTP seen this run; GSTN codes have letters, so masking digits is not enough
+CONFIRMED = set()  # de-duplication keys of the confirmations forwarded this run
+ARMED = {}  # kind -> epoch it was added mid-run; its older messages are stale
+CONSOLE = None  # the status bar, for a run in a terminal
+# Live settings. The ? menu posts changes into "pending"; the relay loop applies them between polls.
+CTL = {"recipients": {}, "deadline": 0.0, "pending": {}, "wake": threading.Event(), "state": None,
+       "dry_run": False}
+CTL_LOCK = threading.Lock()
+
+
+def log(level, event, **fields):
+    parts = [datetime.now().astimezone().isoformat(timespec="seconds"),
+             f"level={level}", f"event={event}", f"run={RUN_ID}", f"pid={os.getpid()}"]
+    for key, value in fields.items():
+        value = str(value)
+        quoted = not value or re.search(r'[\s"=]', value)
+        parts.append(f"{key}={json.dumps(value, ensure_ascii=False) if quoted else value}")
+    line = " ".join(parts)
+    with LOG_LOCK:
+        if LOG:  # None until main opens the log file, e.g. when imported by the tests
+            LOG.write(line + "\n")
+        try:
+            if CONSOLE:
+                CONSOLE.event(level, event, fields)
+            else:
+                print(line, flush=True)
+        except OSError:
+            pass
+
+
+def mask(message):
+    for code in CODES:
+        message = message.replace(code, "#" * len(code))
+    return re.sub(r"\d", "#", message)
+
+
+def iso(epoch):
+    return datetime.fromtimestamp(epoch).astimezone().isoformat(timespec="seconds")
+
+
+def describe(exc):
+    detail = getattr(exc, "stderr", None) or exc
+    return mask(str(detail).strip())[:300]
+
+
+def run(cmd, timeout):
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=True).stdout
+
+
+def notice(body):
+    """Collapse whitespace, then drop the signature and any footer after it."""
+    return re.split(r"\bRegards\b", re.sub(r"\s+", " ", body), maxsplit=1)[0].strip()[:MAX_NOTICE]
+
+
+def sources_from(values):
+    """--source values to active sources, in PROFILES order. "all" is the government sources, never banks."""
+    wanted = set(values)
+    if "all" in wanted:
+        wanted |= set(GOVERNMENT)
+    return [p for p in PROFILES if p in wanted]
+
+
+def bank_text(body, code):
+    """The sentence carrying a bank OTP, so the destination sees what it is for, cut before the
+    security warning. Amounts such as Rs.36000.00 have dots, so a sentence ends only at a dot,
+    ! or ? followed by a space, and the end is the first warning after the code."""
+    text = re.sub(r"\s+", " ", body).strip()
+    at = text.find(code)
+    start = max((m.end() for m in re.finditer(r"[.!?]\s+", text[:at])), default=0)
+    text = text[start:]
+    text = re.sub(r"^(?:Dear|Hi|Hello)\b[^,]{0,60},\s*", "", text, flags=re.I)  # mail greeting
+    after = text.find(code) + len(code)
+    cut = BANK_CUT.search(text, after)
+    text = text[:cut.start() if cut else None].strip()
+    # A warning that starts mid-sentence ("This OTP is valid for ...") leaves a stub; drop a short
+    # stub without digits back to the last sentence end. A dot before a digit is an amount, not an end.
+    stub = re.search(r"[.!?](?!\d)([^.!?]*)$", text[after:])
+    if stub and stub.group(1).strip() and not re.search(r"\d", stub.group(1)) and len(stub.group(1).split()) <= 4:
+        text = text[:after + stub.start() + 1]
+    if len(text) > MAX_BANK_TEXT:
+        text = text[:MAX_BANK_TEXT].rstrip()
+    return text if code in text else code
+
+
+def confirmation_text(source, flat, subject, match):
+    """SMS: the whole body. Mail: "<subject>: <excerpt>", the excerpt starting at the body's start
+    when the match is near it, else at the match (each confirm alternative starts its sentence).
+    flat is the whitespace-collapsed body that match was found in."""
+    if source != "email":
+        return notice(flat)
+    start = 0 if match.start() < EXCERPT else match.start()
+    excerpt = flat[start:start + EXCERPT]
+    if len(flat) > start + EXCERPT and " " in excerpt:
+        excerpt = excerpt.rsplit(" ", 1)[0]  # do not end on half a word
+    excerpt = excerpt.strip()
+    return f"{subject}: {excerpt}" if subject else excerpt
+
+
+def confirmation_key(portal, text):
+    """What makes two confirmations the same event: the ARN, else the CPIN and whether the payment
+    failed. None (never de-duplicated) when the text has neither, as every Income Tax one: two
+    challans for one PAN and year can be paid minutes apart and both must go out."""
+    arn = ARN_RE.search(text)
+    if arn:
+        return portal, "arn", arn.group()
+    cpin = CPIN_RE.search(text)
+    if cpin:
+        failed = bool(re.search(r"\bunsuccessful\b|\bfailed\b", text, re.I))
+        return portal, "cpin", cpin.group(1), "failed" if failed else "ok"
+    return None
+
+
+def to_item(portal, source, body, subject, where, epoch):
+    """Return a forward item (label, text, inline), or None for a message this source does not forward.
+    Inline items are bare government codes and share one line; the rest get a line each."""
+    profile = PROFILES[portal]
+    where = dict(where, portal=portal)
+    match = profile["otp"].search(body)
+    code = next((g for g in match.groups() if g), None) if match else None
+    if code:
+        CODES.add(code)
+    summary = notice(body) or subject
+    fields = dict(where, lag_s=int(time.time() - epoch), body_masked=mask(summary)[:200])
+    label = f"{profile['label']} {source}"
+    if code:
+        log("INFO", "message_detected", **fields, kind="otp")
+        return (label, bank_text(body, code), False) if profile.get("sentence") else (label, code, True)
+    flat = re.sub(r"\s+", " ", body)
+    confirm = profile.get("confirm") and profile["confirm"].search(flat)
+    if confirm:
+        key = confirmation_key(portal, flat)
+        if key in CONFIRMED:
+            log("INFO", "message_skipped", **fields, reason="duplicate")
+            return None
+        if key:
+            CONFIRMED.add(key)
+        log("INFO", "message_detected", **fields, kind="confirmation")
+        return label, confirmation_text(source, flat, subject, confirm), False
+    if not profile["notices"]:
+        log("INFO", "message_skipped", **fields, reason="not_otp")
+        return None
+    log("INFO", "message_detected", **fields, kind="notice")
+    return label, summary, False
+
+
+def sms_body(text, blob):
+    """Older rows have NULL text and keep the body in the attributedBody typedstream."""
+    if text:
+        return text
+    if not blob or b"NSString" not in blob:
+        return ""
+    tail = blob[blob.index(b"NSString") + 8:]
+    if b"+" not in tail:
+        return ""
+    tail = tail[tail.index(b"+") + 1:]
+    size, offset = tail[0], 1
+    if size == 0x81:
+        size, offset = int.from_bytes(tail[1:3], "little"), 3
+    return tail[offset:offset + size].decode("utf-8", "replace")
+
+
+def sms_rows(after_rowid):
+    likes = [like for p in ACTIVE for like in PROFILES[p]["sms_like"]]
+    con = sqlite3.connect(f"file:{CHAT_DB}?mode=ro", uri=True, timeout=5)
+    try:
+        return con.execute(
+            f"""select m.ROWID, h.id, m.text, m.attributedBody, m.date / 1000000000 + ?
+               from message m join handle h on m.handle_id = h.ROWID
+               where m.ROWID > ? and m.is_from_me = 0 and ({" or ".join(["h.id like ?"] * len(likes))})
+               order by m.ROWID""",
+            (APPLE_EPOCH, after_rowid, *likes),
+        ).fetchall()
+    finally:
+        con.close()
+
+
+def max_rowid():
+    con = sqlite3.connect(f"file:{CHAT_DB}?mode=ro", uri=True, timeout=5)
+    try:
+        return con.execute("select coalesce(max(ROWID), 0) from message").fetchone()[0]
+    finally:
+        con.close()
+
+
+def poll_sms(state, oldest, found):
+    for rowid, sender, text, blob, epoch in sms_rows(state["rowid"]):
+        state["rowid"] = max(state["rowid"], rowid)
+        where = {"source": "sms", "id": rowid, "sender": sender, "received_at": iso(epoch)}
+        body = sms_body(text, blob)
+        portal = next((p for p in ACTIVE if PROFILES[p]["sms_sender"].match(sender)), None)
+        if not portal:
+            log("WARN", "message_skipped", **where, reason="sender_not_allowed")
+        elif epoch < max(oldest, ARMED.get(portal, 0)):
+            log("INFO", "message_skipped", **where, reason="stale")
+        elif not body:
+            log("ERROR", "message_skipped", **where, reason="unreadable_body")
+        else:
+            item = to_item(portal, "sms", body, "", where, epoch)
+            if item:
+                found.append(item)
+
+
+def email_domains(kinds):
+    return [PROFILES[p]["email_domain"] for p in kinds if PROFILES[p]["email_domain"]]
+
+
+def email_ids(after_epoch, kinds=None):
+    """Ids of recent mail from the sources' domains (default: the active ones). Searches nothing and
+    returns [] when none of them mails, as ICICI."""
+    domains = email_domains(ACTIVE if kinds is None else kinds)
+    if not domains:
+        return []
+    senders = " OR ".join(domains)
+    out = run([GOG, "gmail", "messages", "search", f"from:({senders}) after:{after_epoch}",
+               "--max", "20", "--json"], timeout=20)
+    return [m["id"] for m in json.loads(out).get("messages") or []]
+
+
+def email_item(message_id, oldest):
+    """Return a forward item, or None if the mail is old, fails DMARC for the portal's domain, or is skipped."""
+    raw = json.loads(run([GOG, "gmail", "get", message_id, "--json"], timeout=20))
+    epoch = int(raw["message"]["internalDate"]) / 1000
+    headers = raw["message"]["payload"]["headers"]
+    header = lambda name: next((h["value"] for h in headers if h["name"].lower() == name), "")
+    subject = header("subject")
+    where = {"source": "email", "id": message_id, "sender": mask(header("from")),
+             "subject": mask(subject), "received_at": iso(epoch)}
+    if epoch < oldest:
+        log("INFO", "message_skipped", **where, reason="stale")
+        return None
+    # Google writes its own verdict; a forged copy elsewhere in the headers must not count.
+    verdict = next((h["value"] for h in headers if h["name"].lower() == "authentication-results"
+                    and h["value"].startswith("mx.google.com")), "")
+    portal = next((p for p in ACTIVE if PROFILES[p]["email_domain"] and re.search(
+        rf"header\.from=(?:[\w-]+\.)*{re.escape(PROFILES[p]['email_domain'])}(?![\w.-])", verdict)), None)
+    if "dmarc=pass" not in verdict or not portal:
+        log("WARN", "message_skipped", **where, reason="dmarc_fail")
+        return None
+    if epoch < ARMED.get(portal, 0):
+        log("INFO", "message_skipped", **where, reason="stale")
+        return None
+    body = re.sub(r"<(style|script)\b.*?</\1>", " ", raw.get("body") or "", flags=re.S | re.I)
+    body = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", body)))
+    return to_item(portal, "email", body, subject, where, epoch)
+
+
+def poll_email(state, oldest, found):
+    # found is shared with the caller, so a failure on one mail keeps the ones before it.
+    for message_id in reversed(email_ids(int(oldest) - 60)):
+        if message_id not in state["seen"]:
+            item = email_item(message_id, oldest)
+            state["seen"].add(message_id)
+            if item:
+                found.append(item)
+
+
+def send_one(name, jid, text):
+    for attempt in range(1, SEND_ATTEMPTS + 1):
+        started = time.time()
+        try:
+            out = run([WACLI, "send", "text", "--to", jid, "--message", text, "--no-preview",
+                       "--timeout", "20s"], timeout=30)
+            log("INFO", "send_ok", to=name, jid=jid, attempt=attempt, elapsed_ms=int((time.time() - started) * 1000),
+                text_masked=mask(text)[:300], wacli_output=mask(out.strip())[:160])
+            return True
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+            final = attempt == SEND_ATTEMPTS
+            log("ERROR" if final else "WARN", "send_failed" if final else "send_retry",
+                to=name, jid=jid, attempt=attempt, error=describe(exc))
+            if not final:
+                time.sleep(2)
+    return False
+
+
+def forward_text(found):
+    """Bare government codes share the first line; bank OTPs, confirmations and notices get a line each."""
+    codes = " ".join(f"{label}: {text}" for label, text, inline in found if inline)
+    lines = [f"{label}: {text}" for label, text, inline in found if not inline]
+    return "\n".join(filter(None, [codes, *lines]))
+
+
+def forward(state, found, recipients, dry_run):
+    text = forward_text(found)
+    if dry_run:
+        log("INFO", "dry_run_would_send", to=",".join(recipients), text_masked=mask(text)[:600])
+        return
+    with ThreadPoolExecutor(len(recipients)) as pool:
+        results = list(pool.map(lambda r: send_one(r[0], r[1], text), recipients.items()))
+    state["delivered"] += sum(results)
+    state["send_failures"] += results.count(False)
+    log("ERROR" if False in results else "INFO", "forward_done", delivered=sum(results),
+        recipients=len(results), items=len(found))
+
+
+def load_recipients():
+    recipients = {}
+    with open(CONFIG_PATH) as config:
+        for line in config:
+            line = line.split("#", 1)[0].strip()
+            if line:
+                name, _, jid = line.rpartition("=")
+                if not name.strip() or not JID_RE.match(jid.strip()):
+                    raise ValueError(f"bad line, expected Name=JID: {line}")
+                recipients[name.strip()] = jid.strip()
+    if not recipients:
+        raise ValueError("no recipients listed")
+    return recipients
+
+
+def take_pid_file():
+    fd = os.open(PID_PATH, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        log("WARN", "start_refused", reason="already_running", running_pid=os.read(fd, 32).decode().strip(),
+            stop=f'kill "$(cat {PID_PATH})"')
+        sys.exit(2)
+    os.ftruncate(fd, 0)
+    os.write(fd, f"{os.getpid()}\n".encode())
+    return fd
+
+
+def preflight(oldest):
+    """Return (sms high-water mark, emails to ignore), or exit 3 naming the failed check."""
+    def fail(check, exc, fix):
+        log("ERROR", "preflight_failed", check=check, error=describe(exc), fix=fix)
+        raise SystemExit(3)
+
+    try:
+        rowid = max_rowid()
+        log("INFO", "preflight", check="sms_db", latest_row=rowid)
+    except sqlite3.Error as exc:
+        fail("sms_db", exc, "needs Full Disk Access; run from a shell that can read ~/Library/Messages/chat.db")
+    try:
+        # With only sources that never mail (ICICI), still check gog against every domain:
+        # a source added mid-run may need it.
+        seen = set(email_ids(int(oldest) - 60, ACTIVE if email_domains(ACTIVE) else list(PROFILES)))
+        log("INFO", "preflight", check="gmail", recent_emails=len(seen))
+    except (subprocess.SubprocessError, ValueError, KeyError) as exc:
+        fail("gmail", exc, "check gog auth, see the gog-reauth skill")
+    try:
+        doctor = json.loads(run([WACLI, "--json", "doctor"], timeout=20))["data"]
+        if not doctor["authenticated"]:
+            raise ValueError("wacli is not authenticated")
+        log("INFO", "preflight", check="wacli", authenticated=True, last_sync=doctor["store"].get("last_sync_at", ""))
+    except (subprocess.SubprocessError, ValueError, KeyError) as exc:
+        fail("wacli", exc, "run wacli auth")
+    return rowid, seen
+
+
+def apply_changes():
+    """Apply what the ? menu posted. Runs on the relay thread, between polls."""
+    global ACTIVE
+    with CTL_LOCK:
+        changes, CTL["pending"] = CTL["pending"], {}
+        if not changes:
+            return
+        if "kinds" in changes:
+            for kind in set(changes["kinds"]) - set(ACTIVE):
+                ARMED[kind] = time.time()
+            ACTIVE = [p for p in PROFILES if p in changes["kinds"]]
+        if "recipients" in changes:
+            CTL["recipients"] = changes["recipients"]
+        if "deadline" in changes:
+            CTL["deadline"] = changes["deadline"]
+    log("INFO", "settings_changed", changed=",".join(changes), portals=",".join(ACTIVE),
+        recipients=",".join(f"{n}={j}" for n, j in CTL["recipients"].items()), deadline=iso(CTL["deadline"]))
+
+
+def relay(args, recipients, reason):
+    start = time.time()
+    once = bool(args.replay_minutes)
+    window = int(args.minutes * 60)
+    deadline = start + window
+    CTL.update(recipients=dict(recipients), deadline=deadline, dry_run=args.dry_run)
+    oldest = start - (args.replay_minutes * 60 if once else STALE_SECONDS)
+    log("INFO", "run_start", program=NAME, portals=",".join(ACTIVE), deadline="none" if once else iso(deadline),
+        window_s=0 if once else window, poll_s=POLL_SECONDS, dry_run=str(args.dry_run).lower(),
+        recipients=",".join(f"{n}={j}" for n, j in recipients.items()),
+        log=LOG_PATH, pid_file="none" if once else PID_PATH, stop="none" if once else f'kill "$(cat {PID_PATH})"',
+        guide=f"act on level=WARN or level=ERROR; heartbeat every 60s; run_end is the last line; schema: otp --help")
+
+    rowid, seen = preflight(oldest)
+    state = {"rowid": 0 if once else rowid, "seen": set() if once else seen, "polls": 0, "delivered": 0,
+             "send_failures": 0, "poll_errors": 0, "failing": {"sms": 0, "email": 0}}
+    CTL["state"] = state
+    log("INFO", "armed", sms_after_row=state["rowid"], emails_ignored=len(state["seen"]))
+
+    next_heartbeat = start + HEARTBEAT_SECONDS
+    while True:
+        apply_changes()
+        found = []
+        for source, poll in (("sms", poll_sms), ("email", poll_email)):
+            try:
+                poll(state, oldest, found)
+                state["failing"][source] = 0
+            except (sqlite3.Error, subprocess.SubprocessError, ValueError, KeyError) as exc:
+                state["failing"][source] += 1
+                state["poll_errors"] += 1
+                failing = state["failing"][source]
+                log("ERROR" if failing >= 3 else "WARN", "poll_error", source=source,
+                    consecutive=failing, error=describe(exc))
+        state["polls"] += 1
+        if found:
+            forward(state, found, CTL["recipients"], args.dry_run)
+        now = time.time()
+        deadline = CTL["deadline"]
+        if once or reason["stop"].is_set() or now >= deadline:
+            break
+        if now >= next_heartbeat:
+            log("INFO", "heartbeat", polls=state["polls"], remaining_s=int(deadline - now), last_sms_row=state["rowid"],
+                emails_seen=len(state["seen"]), delivered=state["delivered"], send_failures=state["send_failures"],
+                poll_errors=state["poll_errors"])
+            next_heartbeat += HEARTBEAT_SECONDS
+        CTL["wake"].wait(min(POLL_SECONDS, max(0, deadline - now)))
+        CTL["wake"].clear()
+        if reason["stop"].is_set():
+            break
+    return state, start
+
+
+def resolve(wanted, whitelist):
+    """Map one --to value to a whitelist name: exact name, JID, phone digits, or a unique part of a name."""
+    key = wanted.strip().lower()
+    digits = re.sub(r"\D", "", wanted)
+    for name, jid in whitelist.items():
+        if key == name.lower() or key == jid or (len(digits) >= 10 and jid.split("@")[0].endswith(digits)):
+            return name
+    hits = [name for name in whitelist if key in name.lower()]
+    if len(hits) == 1:
+        return hits[0]
+    raise ValueError(f"{wanted!r} matches {', '.join(hits) if hits else 'nobody'} on the whitelist")
+
+
+def fzf_pick(items, prompt, header, marked=()):
+    """Multi-pick from items (key -> label) in fzf, with the marked keys listed first and pre-selected.
+    Returns the chosen keys; empty if the picker was cancelled."""
+    keys = [k for k in items if k in marked] + [k for k in items if k not in marked]
+    cmd = [FZF, "--multi", "--height=~40%", "--reverse", f"--prompt={prompt}> ", f"--header={header}",
+           "--delimiter=\t", "--with-nth=2"]
+    if marked:
+        steps = "+".join(f"pos({i})+select" for i in range(1, len(marked) + 1))
+        cmd.append(f"--bind=start:{steps}+first")
+    try:
+        out = subprocess.run(cmd, input="\n".join(f"{k}\t{items[k]}" for k in keys),
+                             stdout=subprocess.PIPE, text=True)
+    except FileNotFoundError:
+        sys.exit(f"fzf not found at {FZF}; pass --to NAME instead")
+    chosen = {line.split("\t", 1)[0] for line in out.stdout.splitlines()}
+    return [k for k in items if k in chosen]
+
+
+def pick(whitelist, marked=()):
+    return fzf_pick({name: name for name in whitelist}, "otp destinations",
+                    "Type to filter. Tab marks several, Enter accepts, Esc cancels", marked)
+
+
+def pick_sources(marked=()):
+    items = {p: f"{PROFILES[p]['label']:<11} {PROFILES[p]['description']}" for p in PROFILES}
+    return fzf_pick(items, "otp sources", "Tab marks several, Enter accepts, Esc cancels. "
+                    "Banks forward OTPs only and are never on unless marked", marked)
+
+
+def foreground():
+    """True when this process owns the terminal: not started with & and not moved there by bg."""
+    try:
+        return os.tcgetpgrp(sys.stdin.fileno()) == os.getpgrp()
+    except OSError:
+        return False
+
+
+CHANGE_KEYS = (b"s", b"d", b"t")  # pressed on their own: sources, destinations, time left
+MENU_ALIASES = {b"r": b"d", b"k": b"s"}  # the ? menu's old letters: recipients, kinds
+
+
+def menu_key(key):
+    """The change a key pressed in the ? menu asks for: s, d or t, or None for back."""
+    key = MENU_ALIASES.get(key, key)
+    return key if key in CHANGE_KEYS else None
+
+
+class Console:
+    """Status bar, s/d/t keys and ? menu for a run in a terminal. Silent about the bar and keys while in the background."""
+
+    def __init__(self):
+        self.fd = sys.stdin.fileno()
+        self.cooked = termios.tcgetattr(self.fd)
+        self.raw = False
+        self.menu_open = False
+        self.suspended = False
+        self.held = []
+        self.lock = threading.RLock()
+        self.closed = threading.Event()
+        threading.Thread(target=self.loop, daemon=True).start()
+
+    # -- terminal mode
+    def set_raw(self, on):
+        if on != self.raw:
+            if on:
+                tty.setcbreak(self.fd, termios.TCSANOW)
+            else:
+                termios.tcsetattr(self.fd, termios.TCSANOW, self.cooked)
+            self.raw = on
+
+    def suspend(self):
+        """Ctrl-Z: give the terminal back as it was."""
+        with self.lock:
+            self.suspended = True
+            if foreground():
+                sys.stdout.write("\r\x1b[2K")
+                sys.stdout.flush()
+                self.set_raw(False)
+            self.raw = False
+
+    def resume(self):
+        self.suspended = False
+
+    def close(self):
+        self.closed.set()
+        with self.lock:
+            if foreground():
+                sys.stdout.write("\r\x1b[2K")
+                sys.stdout.flush()
+                self.set_raw(False)
+
+    # -- output
+    def status(self):
+        with CTL_LOCK:
+            names = ", ".join(CTL["recipients"]) or "-"
+            kinds = ", ".join(PROFILES[p]["label"] for p in ACTIVE) or "-"
+            left = max(0, int(CTL["deadline"] - time.time())) if CTL["deadline"] else 0
+        state = CTL["state"] or {}
+        text = (f" otp{' DRY RUN' if CTL['dry_run'] else ''} | to {names} | {kinds} | {left // 60}:{left % 60:02d} left"
+                f" | sent {state.get('delivered', 0)} | s sources  d destinations  t time  Ctrl-C stop ")
+        width = shutil.get_terminal_size((100, 24)).columns
+        return "\x1b[7m" + text[:max(10, width - 1)] + "\x1b[0m"
+
+    def draw(self):
+        with self.lock:
+            if not self.menu_open and not self.suspended and not self.closed.is_set() and foreground():
+                sys.stdout.write("\r\x1b[2K" + self.status())
+                sys.stdout.flush()
+
+    def emit(self, line):
+        with self.lock:
+            if self.menu_open:
+                self.held.append(line)
+                return
+            bar = foreground() and not self.suspended
+            sys.stdout.write(("\r\x1b[2K" if bar else "") + line + "\n")
+            sys.stdout.flush()
+        if not self.closed.is_set():
+            self.draw()
+
+    def event(self, level, event, f):
+        t = datetime.now().strftime("%H:%M:%S")
+        label = PROFILES.get(f.get("portal"), {}).get("label", "")
+        if event == "run_start":
+            line = f"{t} started; log {LOG_PATH}"
+        elif event == "preflight":
+            line = f"{t} ok {f.get('check')}"
+        elif event == "armed":
+            line = f"{t} watching for new messages"
+        elif event == "message_detected":
+            what = {"otp": "OTP", "confirmation": "confirmation"}.get(f.get("kind"), "notice")
+            line = f"{t} {label} {f.get('source')} {what} received"
+        elif event == "send_ok":
+            line = f"{t}   sent to {f.get('to')}"
+        elif event == "send_retry":
+            line = f"{t}   retrying {f.get('to')}"
+        elif event == "send_failed":
+            line = f"{t}   NOT SENT to {f.get('to')}: {f.get('error')}"
+        elif event == "dry_run_would_send":
+            line = f"{t}   dry run, would send to {f.get('to')}: {f.get('text_masked')}"
+        elif event == "settings_changed":
+            words = {"recipients": "destinations", "kinds": "sources", "deadline": "time"}
+            changed = ", ".join(words.get(c, c) for c in f.get("changed", "").split(","))
+            line = (f"{t} changed {changed}: to {', '.join(CTL['recipients'])}; "
+                    f"{', '.join(PROFILES[p]['label'] for p in ACTIVE)}; until {datetime.now().fromtimestamp(CTL['deadline']):%H:%M}")
+        elif event == "run_end":
+            line = (f"{t} stopped ({f.get('reason')}): sent {f.get('delivered')}, "
+                    f"failed {f.get('send_failures')}, poll errors {f.get('poll_errors')}")
+        elif event == "preflight_failed":
+            line = f"{t} FAILED {f.get('check')}: {f.get('error')}\n         fix: {f.get('fix')}"
+        elif level != "INFO":
+            line = f"{t} {level} {event} " + " ".join(f"{k}={v}" for k, v in f.items())
+        else:
+            return
+        self.emit(line)
+
+    # -- keys
+    def loop(self):
+        last_draw = 0
+        while not self.closed.is_set():
+            if self.suspended or not foreground():
+                time.sleep(0.3)
+                continue
+            with self.lock:
+                self.set_raw(True)
+            if time.time() - last_draw >= 1:
+                self.draw()
+                last_draw = time.time()
+            try:
+                ready, _, _ = select.select([self.fd], [], [], 0.25)
+            except (OSError, ValueError):
+                return
+            if ready and foreground() and not self.suspended:
+                key = os.read(self.fd, 1)
+                if key in (b"?", *CHANGE_KEYS):
+                    self.menu(None if key == b"?" else key)
+                    last_draw = 0
+
+    def menu(self, key=None):
+        """Change one setting: key is s, d or t when pressed on its own; None shows the ? menu first."""
+        with self.lock:
+            self.menu_open = True
+            if key is None:
+                sys.stdout.write("\r\x1b[2K\x1b[1mchange:\x1b[0m [s] sources  [d] destinations  [t] time"
+                                 "   any other key: back")
+                sys.stdout.flush()
+        try:
+            if key is None:
+                key = menu_key(os.read(self.fd, 1))
+            sys.stdout.write("\r\x1b[2K")
+            sys.stdout.flush()
+            with self.lock:
+                self.set_raw(False)
+            change = {}
+            if key == b"d":
+                try:
+                    whitelist = load_recipients()
+                except (OSError, ValueError) as exc:
+                    print(f"whitelist unreadable, nothing changed: {exc}")
+                    whitelist = {}
+                names = pick(whitelist, marked=list(CTL["recipients"])) if whitelist else []
+                if names:
+                    change["recipients"] = {n: whitelist[n] for n in names}
+            elif key == b"s":
+                kinds = pick_sources(marked=list(ACTIVE))
+                if kinds:
+                    change["kinds"] = kinds
+            elif key == b"t":
+                left = max(0, CTL["deadline"] - time.time()) / 60
+                minutes = ask_minutes(default=round(left) or 1, prompt="Minutes left from now")
+                if minutes is not None:
+                    change["deadline"] = time.time() + minutes * 60
+            if change:
+                with CTL_LOCK:
+                    CTL["pending"].update(change)
+                CTL["wake"].set()
+        finally:
+            with self.lock:
+                self.menu_open = False
+                held, self.held = self.held, []
+                if foreground():
+                    self.set_raw(True)
+            for line in held:
+                self.emit(line)
+            self.draw()
+
+
+def ask_minutes(default=DEFAULT_MINUTES, prompt="How many minutes?"):
+    """Ask for a duration; Enter takes the default. Returns None on end of input."""
+    while True:
+        try:
+            answer = input(f"{prompt} [{default}] ").strip()
+        except EOFError:
+            return None
+        if not answer:
+            return default
+        try:
+            minutes = float(answer)
+        except ValueError:
+            minutes = 0
+        if 0 < minutes <= MAX_MINUTES:
+            return minutes
+        print(f"give a number of minutes from 1 to {MAX_MINUTES}")
+
+
+def build_parser():
+    ap = argparse.ArgumentParser(prog=NAME, description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--to", action="append", metavar="NAME",
+                    help="destination: whitelist name (unique part ok), phone or JID; repeatable")
+    ap.add_argument("--minutes", type=float, help=f"how long to run (default {DEFAULT_MINUTES}; asked when picking interactively)")
+    ap.add_argument("--source", "--kind", dest="kind", action="append", choices=[*PROFILES, "all"],
+                    metavar="SOURCE", help="source to watch: " + ", ".join(PROFILES) + ", or all (the "
+                    "government ones, not banks; the default without a terminal); repeatable")
+    ap.add_argument("--dry-run", action="store_true", help="send nothing")
+    ap.add_argument("--replay-minutes", type=float, default=0, help="with --dry-run: one pass over the last N minutes")
+    return ap
+
+
+def choose_sources(named, interactive):
+    """Sources at start: --source if given; else the picker in a terminal, government ones pre-marked
+    (empty if cancelled); else, without a terminal, the government sources."""
+    if named:
+        return sources_from(named)
+    if interactive:
+        return pick_sources(marked=GOVERNMENT)
+    return list(GOVERNMENT)
+
+
+def main():
+    global LOG, ACTIVE, CONSOLE
+    ap = build_parser()
+    args = ap.parse_args()
+
+    if args.replay_minutes and not args.dry_run:
+        ap.error("--replay-minutes only works with --dry-run, so old messages are never sent")
+    if args.minutes is not None and not 0 < args.minutes <= MAX_MINUTES:
+        ap.error(f"--minutes must be from 1 to {MAX_MINUTES}")
+    interactive = sys.stdin.isatty() and sys.stdout.isatty() and foreground()
+    try:
+        whitelist = load_recipients()
+        names = list(dict.fromkeys(resolve(w, whitelist) for w in args.to)) if args.to else []
+    except (OSError, ValueError) as exc:
+        sys.exit(f"destinations: {exc}; the whitelist is {CONFIG_PATH} (Name=JID lines)")
+    if not names and not interactive:
+        ap.error("no terminal to pick destinations in (or running in the background): pass --to NAME")
+
+    ACTIVE = choose_sources(args.kind, interactive)
+    if not ACTIVE:
+        sys.exit("no source picked; nothing started")
+    if not names:
+        names = pick(whitelist)
+        if not names:
+            sys.exit("no destination picked; nothing started")
+    if interactive:
+        print("sources:     ", ", ".join(PROFILES[p]["label"] for p in ACTIVE))
+        print("destinations:", ", ".join(names))
+    recipients = {name: whitelist[name] for name in names}
+    if args.minutes is None:
+        args.minutes = ask_minutes() if interactive and not args.replay_minutes else DEFAULT_MINUTES
+        if args.minutes is None:
+            sys.exit("nothing started")
+
+    os.makedirs(LOG_DIR, exist_ok=True)
+    LOG = open(LOG_PATH, "a", buffering=1)
+
+    once = bool(args.replay_minutes)
+    pid_fd = None if once else take_pid_file()
+    keep_awake = None if once else subprocess.Popen(["/usr/bin/caffeinate", "-i", "-w", str(os.getpid())])
+
+    reason = {"stop": threading.Event(), "name": "deadline"}
+
+    def on_signal(signum, _frame):
+        reason["name"] = f"signal:{signal.Signals(signum).name}"
+        reason["stop"].set()
+        CTL["wake"].set()
+
+    for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(signum, on_signal)
+
+    if not once and sys.stdin.isatty() and sys.stdout.isatty():
+        CONSOLE = Console()
+
+        def on_stop(signum, _frame):
+            CONSOLE.suspend()
+            signal.signal(signal.SIGTSTP, signal.SIG_DFL)
+            os.kill(os.getpid(), signal.SIGTSTP)  # stops here until fg or bg
+            signal.signal(signal.SIGTSTP, on_stop)
+            CONSOLE.resume()
+
+        signal.signal(signal.SIGTSTP, on_stop)
+
+    started = time.time()
+    state, exit_code = None, 0
+    try:
+        state, started = relay(args, recipients, reason)
+        exit_code = 1 if state["send_failures"] else 0
+    except SystemExit as exc:
+        exit_code = exc.code
+        reason["name"] = "preflight_failed"
+    except Exception:
+        exit_code = 4
+        reason["name"] = "crash"
+        log("ERROR", "crashed", error=mask(traceback.format_exc())[-800:])
+    finally:
+        totals = state or {}
+        log("ERROR" if exit_code else "INFO", "run_end", reason=reason["name"], ran_s=int(time.time() - started),
+            polls=totals.get("polls", 0), delivered=totals.get("delivered", 0),
+            send_failures=totals.get("send_failures", 0), poll_errors=totals.get("poll_errors", 0), exit_code=exit_code)
+        if CONSOLE:
+            CONSOLE.close()
+        if keep_awake:
+            keep_awake.terminate()
+        if pid_fd is not None:
+            os.unlink(PID_PATH)
+    sys.exit(exit_code)
+
+
+if __name__ == "__main__":
+    main()

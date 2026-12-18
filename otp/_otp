@@ -1,0 +1,24 @@
+#compdef otp
+# zsh completion for otp. `otp --to <Tab>` offers the names in the shared OTP whitelist
+# (~/.config/otp/recipients), matched fuzzily: case is ignored and the letters you type may be
+# separated by anything, so "asn" finds "Asha Nair". Installed by `make install` into ~/.zfunc.
+
+_otp_recipients() {
+  setopt localoptions extendedglob
+  local file=${XDG_CONFIG_HOME:-$HOME/.config}/otp/recipients line
+  local -a names
+  [[ -r $file ]] || return 1
+  while IFS= read -r line; do
+    line=${${${line%%\#*}##[[:space:]]#}%%[[:space:]]#}
+    [[ $line == ?*=?* ]] && names+=("${${line%=*}%%[[:space:]]#}")
+  done < $file
+  compadd -M 'm:{[:lower:][:upper:]}={[:upper:][:lower:]} r:|?=** l:|=*' -a names
+}
+
+_arguments -s \
+  '(- *)'{-h,--help}'[show help]' \
+  '*--to=[destination from the whitelist]:destination:_otp_recipients' \
+  '--minutes=[how long to run, default 30]:minutes:(15 30 45 60 90 120)' \
+  '*'{--source=,--kind=}'[source to watch; banks only when named]:source:((mca\:MCA gst\:GST incometax\:"Income Tax" aadhaar\:Aadhaar hdfc\:"HDFC Bank OTPs only" icici\:"ICICI Bank OTPs only" all\:"the four government sources, not banks"))' \
+  '--dry-run[send nothing]' \
+  '--replay-minutes=[with --dry-run, one pass over the last N minutes]:minutes:'
